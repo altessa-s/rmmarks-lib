@@ -53,5 +53,23 @@ int main(void) {
   r = blocks(gap, 2);
   CHECK(r->count == 2);
   rmm_blocks_free(r);
+  /* A zero-height mark is a line: one touching a block's edge belongs to
+   * that block, whichever passage the caller listed first. */
+  rmm_page_box flat_and_line[] = {B(.1, .5, .3, .3), B(.1, .5, .3, .4)};
+  r = blocks(flat_and_line, 2);
+  CHECK(r->count == 1);
+  if (r->count) CHECK(box_equal(r->items[0], B(.1, .5, .3, .4)));
+  rmm_blocks_free(r);
+  rmm_page_box line_and_flat[] = {flat_and_line[1], flat_and_line[0]};
+  r = blocks(line_and_flat, 2);
+  CHECK(r->count == 1);
+  if (r->count) CHECK(box_equal(r->items[0], B(.1, .5, .3, .4)));
+  rmm_blocks_free(r);
+  /* Two identical zero-height passages are one block, not two. */
+  rmm_page_box identical[] = {B(.2, .7, .5, .5), B(.2, .7, .5, .5)};
+  r = blocks(identical, 2);
+  CHECK(r->count == 1);
+  if (r->count) CHECK(box_equal(r->items[0], B(.2, .7, .5, .5)));
+  rmm_blocks_free(r);
   return rm_test_report("blocks");
 }
