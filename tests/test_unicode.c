@@ -50,6 +50,8 @@ int main(void) {
   equal_readings("café", "cafe", false);
   equal_readings("Ａ", "A", false); /* Canonical, not compatibility equality. */
   equal_readings("Word", "word", false);
+  equal_readings("K", "\u212A", true);
+  equal_readings("\u1F82", "\u03B1\u0313\u0300\u0345", true);
   const unsigned char bad[][4] = {
       {0xC0, 0x80, 0, 0}, {0xED, 0xA0, 0x80, 0}, {0xF4, 0x90, 0x80, 0x80},
       {0xE2, 0x82, 0, 0}, {0xFF, 0, 0, 0},       {0x80, 0, 0, 0}};

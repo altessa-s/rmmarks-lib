@@ -45,6 +45,13 @@ int main(void) {
       CHECK(!(a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1));
     }
   rmm_blocks_free(r);
+  /* The tall final passage can bridge a gap the short middle one cannot. */
+  rmm_page_box tall[] = {B(0, 1, 0, 1), B(0, 1, 3, 4), B(0, 1, 5, 13)};
+  r = blocks(tall, N(tall));
+  CHECK(r->count == 1);
+  if (r->count) CHECK(box_equal(r->items[0], B(0, 1, 0, 13)));
+  rmm_blocks_free(r);
+
   r = blocks(nullptr, 0);
   CHECK(!r->count);
   rmm_blocks_free(r);

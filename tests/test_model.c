@@ -9,6 +9,11 @@ int main(void) {
                page = B(.25, .5, .25, .75);
   CHECK(box_equal(rmm_box_within(cut, frame), page));
   CHECK(box_equal(rmm_box_inside(page, frame), cut));
+  const double extent = 0x1p1023;
+  frame = B(-extent, 0, 0, 1);
+  CHECK(rmm_box_inside(B(extent, extent, 0, 1), frame).x0 == 2);
+  CHECK(rmm_box_within(B(2, 2, 0, 1), frame).x0 == extent);
+
   frame = B(.1, .8, .2, .6);
   page = B(.3, .5, .3, .4);
   CHECK(box_equal(rmm_box_within(rmm_box_inside(page, frame), frame), page));
