@@ -14,7 +14,21 @@ static rmm_readings* bring(const rmm_line* lines, size_t n,
   return r;
 }
 
+static void large_frame_offsets(void) {
+  const double h = 0x1p1023;
+  rmm_placed_text word = W("offset", h, h, 0, 1);
+  rmm_line line = {&word, 1};
+  size_t number = 0;
+  rmm_mark_strip strip = {B(0, 1, 0, 1), B(-h, 0, 0, 1)};
+  rmm_readings* r = bring(&line, 1, &strip, 1, &number, 1);
+  CHECK(r->count == 1);
+  if (r->count) CHECK(r->items[0].lines[0].pieces[0].box.x0 == 2);
+  rmm_readings_free(r);
+}
+
 int main(void) {
+  large_frame_offsets();
+
   rmm_mark_strip strips[] = {{B(.1, .9, .1, .2), B(0, 1, 0, .4)},
                              {B(.1, .9, .5, .6), B(0, 1, .6, 1)}};
   size_t numbers[] = {3, 7};

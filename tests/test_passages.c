@@ -188,7 +188,37 @@ static void thresholds_and_ownership(void) {
   rmm_passages_free(r);
 }
 
+static void extreme_line_spans(void) {
+  const double h = 0x1p1023;
+  rmm_placed_text words[] = {W("upper", 0, 1, -h, 0), W("lower", 0, 1, 0, h)};
+  rmm_line line = LINE(words);
+  rmm_page_box far = B(0, 1, h / 4, h / 4);
+  rmm_passages* r = find(&far, 1, &line, 1, nullptr, 0);
+  CHECK(r->count == 0);
+  rmm_passages_free(r);
+
+  words[0].box = B(-h, 0, 0, 1);
+  words[1].box = B(h * .875, h, 0, 1);
+  rmm_page_box left = B(-h, 0, 0, 1);
+  r = find(&left, 1, &line, 1, nullptr, 0);
+  CHECK(r->count == 1);
+  if (r->count) TEXT(r->items[0].text, "upper");
+  rmm_passages_free(r);
+
+  /* Only the primary reading supplies the output box. */
+  rmm_page_box wide = B(-h, h * .75, 0, 1);
+  rmm_placed_text primary = W("page", 0, 1, 0, 1);
+  rmm_line page = {&primary, 1};
+  rmm_band_reading alone = {0, &line, 1};
+  r = find(&wide, 1, &page, 1, &alone, 1);
+  CHECK(r->count == 1);
+  if (r->count) TEXT(r->items[0].second, "upper lower");
+  rmm_passages_free(r);
+}
+
 int main(void) {
+  extreme_line_spans();
+
   handwritten_notes();
   word_and_line();
   columns_and_split_lines();

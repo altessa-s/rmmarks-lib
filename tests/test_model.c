@@ -9,6 +9,11 @@ int main(void) {
                page = B(.25, .5, .25, .75);
   CHECK(box_equal(rmm_box_within(cut, frame), page));
   CHECK(box_equal(rmm_box_inside(page, frame), cut));
+  const double extent = 0x1p1023;
+  frame = B(-extent, 0, 0, 1);
+  CHECK(rmm_box_inside(B(extent, extent, 0, 1), frame).x0 == 2);
+  CHECK(rmm_box_within(B(2, 2, 0, 1), frame).x0 == extent);
+
   frame = B(.1, .8, .2, .6);
   page = B(.3, .5, .3, .4);
   CHECK(box_equal(rmm_box_within(rmm_box_inside(page, frame), frame), page));
@@ -32,7 +37,7 @@ int main(void) {
   rmm_placed_text placed = rmm_place_line(recognized);
   TEXT(placed.text, "Здесь отмечено одно");
   CHECK(box_equal(placed.box, page));
-  CHECK(strcmp(RMMARKS_VERSION_STRING, "1.1.2") == 0);
+  CHECK(strcmp(RMMARKS_VERSION_STRING, "1.1.3") == 0);
   for (int i = 0; i <= 3; i += 1)
     CHECK(strlen(rmm_status_string((rmm_status)i)) > 0);
   CHECK(strcmp(rmm_status_string((rmm_status)999), "unknown status") == 0);

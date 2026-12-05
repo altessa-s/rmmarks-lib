@@ -11,7 +11,8 @@ static void allocation_failures(void) {
   rmm_page_box bands[] = {B(0, 1, 0, 1), B(0, 1, 0, 1)};
   rmm_placed_text p = W("café", 0, 1, 0, 1),
                   q = W("cafe\u0301 autre", 0, 1, 0, 1);
-  rmm_line line = {&p, 1}, cut = {&q, 1};
+  rmm_placed_text words[] = {p, W("note", 0, 1, 0, 1)};
+  rmm_line line = LINE(words), cut = {&q, 1};
   rmm_band_reading alone = {0, &cut, 1};
   bool complete = false;
   for (size_t i = 0; i < 1000; i += 1) {
@@ -85,7 +86,42 @@ static void allocation_failures(void) {
   rmm_test_fail_after(SIZE_MAX);
 }
 
+static void unrepresentable_results(void) {
+  const double h = 0x1p1023;
+  rmm_placed_text words[] = {W("left", -h, 1, 0, 1), W("right", 0, h, 0, 1)};
+  rmm_line lines[] = {{words, 1}, {words + 1, 1}};
+  rmm_page_box middle = B(-1, 1, 0, 1);
+  rmm_passages sentinel = {0}, *passages = &sentinel;
+  rmm_error error;
+
+  CHECK(rmm_text_passages(&middle, 1, lines, 2, nullptr, 0, &passages,
+                          &error) == RMM_ERR_INVALID_ARGUMENT);
+  CHECK(error.status == RMM_ERR_INVALID_ARGUMENT && passages == &sentinel);
+  if (passages != &sentinel) rmm_passages_free(passages);
+
+  /* The band covers 7/8 of the line. Even the word outside the band
+   * belongs to a whole-line selection. */
+  words[1].box.x0 = h * .875;
+  rmm_line line = LINE(words);
+  rmm_page_box wide = B(-h, h * .75, 0, 1);
+  passages = &sentinel;
+  CHECK(rmm_text_passages(&wide, 1, &line, 1, nullptr, 0, &passages, &error) ==
+        RMM_ERR_INVALID_ARGUMENT);
+  CHECK(error.status == RMM_ERR_INVALID_ARGUMENT && passages == &sentinel);
+  if (passages != &sentinel) rmm_passages_free(passages);
+
+  rmm_marked_passage input[] = {{.place = B(-h, 1, 0, 1)},
+                                {.place = B(0, h, 0, 1)}};
+  rmm_blocks marker = {0}, *blocks = &marker;
+  CHECK(rmm_text_blocks(input, N(input), &blocks, &error) ==
+        RMM_ERR_INVALID_ARGUMENT);
+  CHECK(error.status == RMM_ERR_INVALID_ARGUMENT && blocks == &marker);
+  if (blocks != &marker) rmm_blocks_free(blocks);
+}
+
 int main(void) {
+  unrepresentable_results();
+
   rmm_passages sentinel = {0}, *out = &sentinel;
   CHECK(rmm_text_passages(nullptr, 1, nullptr, 0, nullptr, 0, &out, nullptr) ==
         RMM_ERR_INVALID_ARGUMENT);
