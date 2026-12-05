@@ -122,7 +122,7 @@ empty successful result is distinct from failure. `out_error` is optional.
 | Status | Meaning |
 |---|---|
 | `RMM_OK` | A complete result, possibly empty |
-| `RMM_ERR_INVALID_ARGUMENT` | Invalid pointer/count pair, impossible count, non-finite geometry, duplicate `alone` keys, or coordinate transform overflow |
+| `RMM_ERR_INVALID_ARGUMENT` | Invalid pointer/count pair, impossible count, non-finite geometry, duplicate `alone` keys, coordinate transform overflow, or a passage or block whose combined box a later call would reject |
 | `RMM_ERR_OUT_OF_MEMORY` | Allocation failed or requested storage would overflow |
 | `RMM_ERR_INVALID_UTF8` | An input text is not valid UTF-8 |
 
