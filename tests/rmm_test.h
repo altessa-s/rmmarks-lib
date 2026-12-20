@@ -56,11 +56,13 @@ static int rm_test_checks = 0;
     }                                                                   \
   } while (0)
 
+/* Prints the suite summary and returns the process exit code. */
 [[maybe_unused]] static int rm_test_report(const char* suite) {
   if (rm_test_failures == 0) {
     printf("%s: %d checks, all passed\n", suite, rm_test_checks);
     return 0;
   }
+
   printf("%s: %d checks, %d FAILED\n", suite, rm_test_checks, rm_test_failures);
   return 1;
 }

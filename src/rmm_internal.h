@@ -10,6 +10,7 @@
 
 #include "rmmarks/rmmarks.h"
 
+/* Opaque owner of every allocation behind one result. */
 typedef struct rmm_arena rmm_arena;
 
 /* Creates an empty arena. Returns nullptr on allocation failure. */

@@ -16,11 +16,13 @@
 #define CHECK(x) RM_CHECK(x, "%s", #x)
 #define TEXT(s, expected) \
   RM_CHECK_EQ_STR((s).bytes, (s).length, expected, "text")
+/* True when every edge of a and b agrees within a tiny tolerance. */
 [[maybe_unused]] static bool box_equal(rmm_page_box a, rmm_page_box b) {
   return fabs(a.x0 - b.x0) < 1e-12 && fabs(a.y0 - b.y0) < 1e-12 &&
          fabs(a.x1 - b.x1) < 1e-12 && fabs(a.y1 - b.y1) < 1e-12;
 }
 
+/* Runs rmm_text_passages and requires success; returns the result. */
 [[maybe_unused]] static rmm_passages* find(const rmm_page_box* bands, size_t n,
                                            const rmm_line* lines, size_t m,
                                            const rmm_band_reading* alone,
@@ -30,10 +32,12 @@
   rmm_status status =
       rmm_text_passages(bands, n, lines, m, alone, a, &r, &error);
   CHECK(status == RMM_OK);
+
   if (!r) {
     fprintf(stderr, "%s\n", error.message);
     exit(1);
   }
+
   return r;
 }
 #endif

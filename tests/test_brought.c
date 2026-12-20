@@ -4,16 +4,20 @@
 
 #include "marks_test.h"
 
+/* Runs rmm_text_brought and requires success; returns the result. */
 static rmm_readings* bring(const rmm_line* lines, size_t n,
                            const rmm_mark_strip* strips, size_t s,
                            const size_t* numbers, size_t m) {
   rmm_readings* r = nullptr;
   CHECK(rmm_text_brought(lines, n, strips, s, numbers, m, &r, nullptr) ==
         RMM_OK);
+
   if (!r) exit(1);
+
   return r;
 }
 
+/* Checks that boxes stay finite when a strip sits at a huge offset. */
 static void large_frame_offsets(void) {
   const double h = 0x1p1023;
   rmm_placed_text word = W("offset", h, h, 0, 1);
@@ -22,10 +26,14 @@ static void large_frame_offsets(void) {
   rmm_mark_strip strip = {B(0, 1, 0, 1), B(-h, 0, 0, 1)};
   rmm_readings* r = bring(&line, 1, &strip, 1, &number, 1);
   CHECK(r->count == 1);
+
   if (r->count) CHECK(r->items[0].lines[0].pieces[0].box.x0 == 2);
+
   rmm_readings_free(r);
 }
 
+/* Checks how lines are grouped by strip and mapped from sheet to page
+ * coordinates. */
 int main(void) {
   large_frame_offsets();
 
@@ -37,6 +45,7 @@ int main(void) {
   rmm_line lines[] = {{&reaching, 1}, {&between, 1}};
   rmm_readings* r = bring(lines, 2, strips, 2, numbers, 2);
   CHECK(r->count == 1);
+
   if (r->count) {
     CHECK(r->items[0].band == 7);
     CHECK(r->items[0].line_count == 1);
@@ -45,6 +54,7 @@ int main(void) {
     CHECK(fabs(p.box.y0 - .4375) < 1e-12 && fabs(p.box.x1 - .9) < 1e-12);
     CHECK(p.text.bytes != reaching.text.bytes);
   }
+
   rmm_readings_free(r);
   strips[0].in_sheet.y1 = .5;
   strips[1].in_sheet.y0 = .5;
@@ -53,11 +63,13 @@ int main(void) {
   rmm_line line = LINE(words);
   r = bring(&line, 1, strips, 2, numbers, 2);
   CHECK(r->count == 1);
+
   if (r->count) {
     CHECK(r->items[0].band == 7);
     CHECK(r->items[0].lines[0].count == 2);
     TEXT(r->items[0].lines[0].pieces[1].text, "ру");
   }
+
   rmm_readings_free(r);
   r = bring(&line, 1, strips, 2, numbers, 1);
   CHECK(!r->count);
@@ -69,7 +81,9 @@ int main(void) {
   line = (rmm_line){&boundary, 1};
   r = bring(&line, 1, strips, 2, numbers, 2);
   CHECK(r->count == 1);
+
   if (r->count) CHECK(r->items[0].band == 3);
+
   rmm_readings_free(r);
   /* Multiple strips may map to one band, retaining both input lines. */
   size_t repeated[] = {3, 3};
@@ -77,10 +91,12 @@ int main(void) {
   rmm_line rows[] = {{p, 1}, {p + 1, 1}};
   r = bring(rows, 2, strips, 2, repeated, 2);
   CHECK(r->count == 1);
+
   if (r->count) {
     CHECK(r->items[0].line_count == 2);
     TEXT(r->items[0].lines[1].pieces[0].text, "b");
   }
+
   rmm_readings_free(r);
   return rm_test_report("brought");
 }
