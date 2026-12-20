@@ -139,22 +139,21 @@ literals. Optional strings (`item`, `page_id`, `second`) use `bytes == nullptr`
 for absence. An empty present string can use a non-null pointer with length zero.
 
 The library shares no mutable production state and emits no logs. Each call
-can run independently on a caller's thread. Serialization belongs to the host:
-Swift's `Codable`, `Hashable` and `Sendable` conformances are not JSON codecs,
-hash containers or concurrency machinery in this C package. Preserve absent
-optional fields when adapting existing stored records.
+can run independently on a caller's thread. Serialization (JSON, hashing)
+belongs to the host; preserve absent optional fields when adapting stored
+records.
 
 ## Validation
 
 `check` runs seven suites: model, passages, blocks, brought, allocation/input
-errors, Unicode and a deterministic fuzz smoke test. Allocation failure is injected at every logical
-allocation in each public allocating operation; production builds do not
-export the injection hooks.
+errors, Unicode and a deterministic fuzz smoke test. Allocation failure is
+injected at every logical allocation in each public allocating operation;
+production builds do not export the injection hooks.
 
 CI covers static/shared builds on Linux and macOS, clang builds on Windows,
 sanitizers, exact shared-library exports, installation, CMake/pkg-config
 consumers, libFuzzer and a clang-format check. CodeQL and nightly fuzz
-workflows follow the sibling package. The version is declared once in
+workflows run as in the sibling package. The version is declared once in
 `include/rmmarks/rmmarks.h`; the release workflow requires the pushed tag to
 match it.
 
