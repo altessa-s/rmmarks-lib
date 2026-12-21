@@ -35,30 +35,35 @@ struct rmm_arena {
 constexpr size_t RMM_ARENA_CHUNK = 4096u;
 
 #ifdef RMMARKS_TESTING
-static _Thread_local size_t rmm_test_arena_remaining = SIZE_MAX;
-static _Thread_local bool rmm_test_arena_failed;
+/* Allocations still allowed before the injected failure; SIZE_MAX when the
+ * hook is disarmed. Per thread, so parallel tests do not share a budget. */
+static thread_local size_t rmm_test_remaining = SIZE_MAX;
+/* True once the armed allocation has been failed. */
+static thread_local bool rmm_test_failed;
 
-/* Makes the arena fail its next allocation after count more succeed. */
+/* Lets count more allocations succeed and fails the one after them, once;
+ * SIZE_MAX disarms the hook. */
 void rmm_test_fail_after(size_t count) {
-  rmm_test_arena_remaining = count;
-  rmm_test_arena_failed = false;
+  rmm_test_remaining = count;
+  rmm_test_failed = false;
 }
 
-/* True once an allocation has been failed on purpose. */
-bool rmm_test_did_fail(void) { return rmm_test_arena_failed; }
+/* True once an allocation armed by rmm_test_fail_after has been failed. */
+bool rmm_test_did_fail(void) { return rmm_test_failed; }
 #endif
 
-/* True once per forced failure armed by rmm_test_fail_after, for tests. */
+/* True for the one allocation rmm_test_fail_after armed, which disarms the
+ * hook again; always false outside test builds. */
 static bool rmm_should_fail(void) {
 #ifdef RMMARKS_TESTING
-  if (rmm_test_arena_remaining != SIZE_MAX) {
-    if (rmm_test_arena_remaining == 0) {
-      rmm_test_arena_remaining = SIZE_MAX;
-      rmm_test_arena_failed = true;
+  if (rmm_test_remaining != SIZE_MAX) {
+    if (rmm_test_remaining == 0) {
+      rmm_test_remaining = SIZE_MAX;
+      rmm_test_failed = true;
       return true;
     }
 
-    rmm_test_arena_remaining -= 1;
+    rmm_test_remaining -= 1;
   }
 #endif
   return false;
