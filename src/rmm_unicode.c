@@ -5,8 +5,10 @@
 #include "rmm_internal.h"
 #include "rmm_unicode_data.h"
 
-/* Invalid UTF-8 is refused at the boundary rather than repaired in silence.
- * The caller decides whether OCR bytes should be repaired before this API. */
+/* Decodes the UTF-8 scalar that starts at byte at of s into *cp and returns
+ * the offset just past it, or 0 at the end of s or on an ill-formed
+ * sequence. Overlong forms, surrogates and values past U+10FFFF are refused
+ * at the boundary, never repaired. */
 size_t rmm_utf8_next(rmm_str s, size_t at, uint32_t* cp) {
   if (at >= s.length) return 0;
 
@@ -82,6 +84,115 @@ static uint8_t property(uint32_t cp, const rmm_unicode_range* table, size_t n) {
   return 0;
 }
 
+/* A code point with its canonical combining class and input order. */
+typedef struct {
+  /* The code point. */
+  uint32_t cp;
+  /* Its canonical combining class. */
+  uint8_t ccc;
+  /* Its index in the input, to keep sorting stable. */
+  size_t order;
+} scalar;
+
+/* qsort comparator for canonical ordering: by combining class, with ties
+ * broken by original order to keep the sort stable. */
+static int by_combining(const void* a, const void* b) {
+  const scalar *x = a, *y = b;
+
+  if (x->ccc != y->ccc) return (x->ccc > y->ccc) - (x->ccc < y->ccc);
+
+  return (x->order > y->order) - (x->order < y->order);
+}
+
+/* The canonical decomposition entry for cp, or nullptr if cp has none. */
+static const rmm_decomposition* decomposition(uint32_t cp) {
+  size_t lo = 0, hi = rmm_decompositions_count;
+
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+
+    if (rmm_decompositions[mid].scalar < cp)
+      lo = mid + 1;
+    else if (rmm_decompositions[mid].scalar > cp)
+      hi = mid;
+    else
+      return &rmm_decompositions[mid];
+  }
+
+  return nullptr;
+}
+
+/* Stores in *out how many scalars the decomposition of a string of length
+ * bytes can reach, or returns false when that count overflows size_t. ASCII
+ * contributes one scalar per byte; every other scalar takes at least two
+ * bytes and decomposes into at most four. */
+static bool nfd_capacity(size_t length, size_t* out) {
+  if (length > SIZE_MAX / 2) return false;
+
+  *out = length * 2;
+  return true;
+}
+
+/* Writes the canonical (NFD) decomposition of s into values, which holds
+ * nfd_capacity scalars, and its length into *count. Hangul syllables are
+ * decomposed by arithmetic, everything else through the table, and each run
+ * of combining marks is then put in canonical order. Returns false if s is
+ * not well-formed UTF-8. */
+static bool decompose(rmm_str s, scalar* values, size_t* count) {
+  size_t used = 0;
+
+  for (size_t at = 0; at < s.length;) {
+    uint32_t cp, parts[4];
+    at = rmm_utf8_next(s, at, &cp);
+
+    if (!at) return false;
+
+    size_t n = 1;
+    parts[0] = cp;
+
+    if (cp >= 0xAC00 && cp <= 0xD7A3) {
+      uint32_t index = cp - 0xAC00;
+      parts[0] = 0x1100 + index / 588;
+      parts[1] = 0x1161 + (index % 588) / 28;
+      parts[2] = 0x11A7 + index % 28;
+      n = index % 28 ? 3 : 2;
+    } else {
+      const rmm_decomposition* d = decomposition(cp);
+
+      if (d) {
+        memcpy(parts, d->parts, sizeof parts);
+        n = d->count;
+      }
+    }
+
+    for (size_t i = 0; i < n; i += 1) {
+      values[used] = (scalar){
+          parts[i], property(parts[i], rmm_combining, rmm_combining_count),
+          used};
+      used += 1;
+    }
+  }
+
+  /* Canonical order with stable ties, without quadratic insertion over a
+   * hostile string consisting of thousands of combining marks. */
+  for (size_t at = 0; at < used;) {
+    if (values[at].ccc == 0) {
+      at += 1;
+      continue;
+    }
+
+    size_t end = at + 1;
+
+    while (end < used && values[end].ccc != 0) end += 1;
+
+    qsort(values + at, end - at, sizeof *values, by_combining);
+    at = end;
+  }
+
+  *count = used;
+  return true;
+}
+
 /* True if cp is a Unicode space, line or paragraph separator treated as
  * whitespace for trimming. */
 static bool whitespace(uint32_t cp) {
@@ -128,109 +239,20 @@ rmm_str rmm_trim(rmm_str s) {
   return (rmm_str){s.bytes + start, end - start};
 }
 
-/* A code point with its canonical combining class and input order. */
-typedef struct {
-  /* The code point. */
-  uint32_t cp;
-  /* Its canonical combining class. */
-  uint8_t ccc;
-  /* Its index in the input, to keep sorting stable. */
-  size_t order;
-} scalar;
-
-/* qsort comparator for canonical ordering: by combining class, with ties
- * broken by original order to keep the sort stable. */
-static int by_combining(const void* a, const void* b) {
-  const scalar *x = a, *y = b;
-
-  if (x->ccc != y->ccc) return (x->ccc > y->ccc) - (x->ccc < y->ccc);
-
-  return (x->order > y->order) - (x->order < y->order);
-}
-
-/* The canonical decomposition entry for cp, or nullptr if cp has none. */
-static const rmm_decomposition* decomposition(uint32_t cp) {
-  size_t lo = 0, hi = rmm_decompositions_count;
-
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2;
-
-    if (rmm_decompositions[mid].scalar < cp)
-      lo = mid + 1;
-    else if (rmm_decompositions[mid].scalar > cp)
-      hi = mid;
-    else
-      return &rmm_decompositions[mid];
-  }
-
-  return nullptr;
-}
-
-/* Expands s into its canonical (NFD) decomposition, in canonical order,
- * computing Hangul syllable decompositions rather than looking them up.
- * Writes the scalar array to *out and its length to *count. */
+/* Canonically decomposes s into an array allocated from arena, stored in
+ * *out with its length in *count. */
 static rmm_status nfd(rmm_arena* arena, rmm_str s, scalar** out,
                       size_t* count) {
-  /* ASCII contributes one scalar per byte. Each other scalar takes at
-   * least two bytes and decomposes into at most four scalars. */
-  if (s.length > SIZE_MAX / 2) return RMM_ERR_OUT_OF_MEMORY;
+  size_t capacity;
 
-  scalar* values = rmm_arena_array(arena, s.length * 2, sizeof *values);
+  if (!nfd_capacity(s.length, &capacity)) return RMM_ERR_OUT_OF_MEMORY;
+
+  scalar* values = rmm_arena_array(arena, capacity, sizeof *values);
 
   if (!values) return RMM_ERR_OUT_OF_MEMORY;
-
-  size_t used = 0;
-
-  for (size_t at = 0; at < s.length;) {
-    uint32_t cp, parts[4];
-    at = rmm_utf8_next(s, at, &cp);
-
-    if (!at) return RMM_ERR_INVALID_UTF8;
-
-    size_t n = 1;
-    parts[0] = cp;
-
-    if (cp >= 0xAC00 && cp <= 0xD7A3) {
-      uint32_t index = cp - 0xAC00;
-      parts[0] = 0x1100 + index / 588;
-      parts[1] = 0x1161 + (index % 588) / 28;
-      parts[2] = 0x11A7 + index % 28;
-      n = index % 28 ? 3 : 2;
-    } else {
-      const rmm_decomposition* d = decomposition(cp);
-
-      if (d) {
-        memcpy(parts, d->parts, sizeof parts);
-        n = d->count;
-      }
-    }
-
-    for (size_t i = 0; i < n; i += 1) {
-      values[used] = (scalar){
-          parts[i], property(parts[i], rmm_combining, rmm_combining_count),
-          used};
-      used += 1;
-    }
-  }
-
-  /* Canonical order with stable ties, without quadratic insertion over a
-   * hostile string consisting of thousands of combining marks. */
-  for (size_t at = 0; at < used;) {
-    if (values[at].ccc == 0) {
-      at += 1;
-      continue;
-    }
-
-    size_t end = at + 1;
-
-    while (end < used && values[end].ccc != 0) end += 1;
-
-    qsort(values + at, end - at, sizeof *values, by_combining);
-    at = end;
-  }
+  if (!decompose(s, values, count)) return RMM_ERR_INVALID_UTF8;
 
   *out = values;
-  *count = used;
   return RMM_OK;
 }
 
