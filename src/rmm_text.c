@@ -71,6 +71,43 @@ static size_t table_capacity(size_t count) {
   return capacity;
 }
 
+/* An open-addressed hash table of 1-based indices into some array; a zero
+ * slot is empty. The caller owns the array and decides what matches. */
+typedef struct {
+  /* The slots, capacity of them. */
+  size_t* slots;
+  /* capacity - 1, where capacity is a power of two. */
+  size_t mask;
+} slot_table;
+
+/* Allocates from arena a table that can hold count indices at a load of at
+ * most one half. Returns false on overflow or allocation failure. */
+static bool slot_table_create(rmm_arena* arena, size_t count, slot_table* out) {
+  size_t capacity = table_capacity(count);
+  size_t* slots = rmm_arena_calloc(arena, capacity, sizeof *slots);
+
+  if (!capacity || !slots) return false;
+
+  *out = (slot_table){slots, capacity - 1};
+  return true;
+}
+
+/* Probes t from hash and returns the first slot that is empty or holds an
+ * index for which matches, called with context and that 0-based index,
+ * answers true. The caller inserts by storing its index + 1 in an empty
+ * slot. */
+static size_t slot_table_find(slot_table t, uint64_t hash,
+                              bool (*matches)(const void* context,
+                                              size_t index),
+                              const void* context) {
+  size_t slot = (size_t)hash & t.mask;
+
+  while (t.slots[slot] && !matches(context, t.slots[slot] - 1))
+    slot = (slot + 1) & t.mask;
+
+  return slot;
+}
+
 /* qsort comparator ordering key_index entries by key. */
 static int key_order(const void* a, const void* b) {
   const key_index *x = a, *y = b;
@@ -275,6 +312,171 @@ static int passage_order(const void* a, const void* b) {
   return (x->band > y->band) - (x->band < y->band);
 }
 
+/* What rmm_text_passages shares across bands while it builds passages. */
+typedef struct {
+  /* Owns the result, which outlives the call. */
+  rmm_arena* arena;
+  /* Owns the working state, freed when the call returns. */
+  rmm_arena* work;
+  /* The bands being read. */
+  const rmm_page_box* bands;
+  /* The page lines. */
+  const rmm_line* lines;
+  /* Number of page lines, then of pieces across them. */
+  size_t line_count, total;
+  /* Each page line's bounds, or null when select_text computes them. */
+  const rmm_page_box* spans;
+  /* The alternate readings. */
+  const rmm_band_reading* alone;
+  /* Number of alternate readings. */
+  size_t alone_count;
+  /* The readings' bands with their indices, sorted by band. */
+  const key_index* keys;
+  /* Number of pieces in each alternate reading. */
+  const size_t* alone_totals;
+  /* The result being filled. */
+  rmm_passages* result;
+  /* The result's passages, one slot per band. */
+  rmm_marked_passage* items;
+  /* Working state of each passage, by the passage's index. */
+  passage_work* meta;
+  /* Passages that quote a page selection, keyed by the selection's hash. */
+  slot_table quoted;
+} passage_build;
+
+/* What a probe of passage_build.quoted compares against. */
+typedef struct {
+  /* The page selection being looked up. */
+  const selection* page;
+  /* The working state that holds each quoted selection. */
+  const passage_work* meta;
+} quoted_probe;
+
+/* True if the passage at index quoted exactly the probe's page selection. */
+static bool quotes_selection(const void* context, size_t index) {
+  const quoted_probe* probe = context;
+  return same_selection(*probe->page, probe->meta[index].selected);
+}
+
+/* Records band as one more repeat of the passage whose working state is
+ * first, keeping the repeats in band order. */
+static rmm_status record_repeat(rmm_arena* work, passage_work* first,
+                                size_t band) {
+  repeat* again = rmm_arena_calloc(work, 1, sizeof *again);
+
+  if (!again) return RMM_ERR_OUT_OF_MEMORY;
+
+  again->band = band;
+
+  if (first->last)
+    first->last->next = again;
+  else
+    first->first = again;
+
+  first->last = again;
+  first->repeats += 1;
+  return RMM_OK;
+}
+
+/* Reads band's own alternate reading into *cut, leaving it empty when the
+ * band has none. Whether it becomes the passage's second text is decided by
+ * build_page_passage, once the quoted box is checked and the text copied. */
+static rmm_status merge_alone_readings(passage_build* b, rmm_arena* scratch,
+                                       size_t band, selection* cut) {
+  size_t own = find_key(b->keys, b->alone_count, band);
+
+  if (own == SIZE_MAX) return RMM_OK;
+
+  return select_text(scratch, b->bands[band], b->alone[own].lines,
+                     b->alone[own].line_count, b->alone_totals[own], nullptr,
+                     cut);
+}
+
+/* Reads band from the page and from its alternate reading, then either
+ * records it as a repeat of an earlier passage with the same page selection
+ * or appends a new passage quoting whichever selection it has. scratch holds
+ * the band's temporary selections. */
+static rmm_status build_page_passage(passage_build* b, rmm_arena* scratch,
+                                     size_t band) {
+  selection page = {0}, cut = {0};
+  rmm_status status = select_text(scratch, b->bands[band], b->lines,
+                                  b->line_count, b->total, b->spans, &page);
+
+  if (status != RMM_OK) return status;
+
+  size_t slot = 0;
+
+  if (page.count) {
+    quoted_probe probe = {&page, b->meta};
+    slot = slot_table_find(b->quoted, page.hash, quotes_selection, &probe);
+
+    if (b->quoted.slots[slot])
+      return record_repeat(b->work, &b->meta[b->quoted.slots[slot] - 1], band);
+  }
+
+  status = merge_alone_readings(b, scratch, band, &cut);
+
+  if (status != RMM_OK) return status;
+
+  selection quoted = page.count ? page : cut;
+
+  if (!quoted.count) return RMM_OK;
+  if (!rmm_box_valid(quoted.place)) return RMM_ERR_INVALID_ARGUMENT;
+
+  size_t at = b->result->count;
+  rmm_marked_passage* p = &b->items[at];
+  p->band = band;
+  p->place = quoted.place;
+
+  if (!copy_string(b->arena, quoted.text, &p->text))
+    return RMM_ERR_OUT_OF_MEMORY;
+
+  if (page.count && cut.count) {
+    bool equal;
+    status = rmm_text_equal(scratch, page.text, cut.text, &equal);
+
+    if (status != RMM_OK) return status;
+
+    if (!equal && !copy_string(b->arena, cut.text, &p->second))
+      return RMM_ERR_OUT_OF_MEMORY;
+  }
+
+  if (page.count) {
+    identity* identities =
+        rmm_arena_array(b->work, page.count, sizeof *identities);
+
+    if (!identities) return RMM_ERR_OUT_OF_MEMORY;
+
+    memcpy(identities, page.pieces, page.count * sizeof *identities);
+    b->meta[at].selected = (selection){
+        .pieces = identities, .count = page.count, .hash = page.hash};
+    b->quoted.slots[slot] = at + 1;
+  }
+
+  b->result->count += 1;
+  return RMM_OK;
+}
+
+/* Copies each passage's list of repeating bands into the result arena. */
+static rmm_status attach_repeats(passage_build* b) {
+  for (size_t i = 0; i < b->result->count; i += 1)
+    if (b->meta[i].repeats) {
+      size_t* again =
+          rmm_arena_calloc(b->arena, b->meta[i].repeats, sizeof *again);
+
+      if (!again) return RMM_ERR_OUT_OF_MEMORY;
+
+      size_t at = 0;
+
+      for (repeat* r = b->meta[i].first; r; r = r->next) again[at++] = r->band;
+
+      b->items[i].again = again;
+      b->items[i].again_count = at;
+    }
+
+  return RMM_OK;
+}
+
 /* Builds one passage per band from page lines and alternate readings; see
  * text.h. */
 rmm_status rmm_text_passages(const rmm_page_box* bands, size_t band_count,
@@ -296,28 +498,37 @@ rmm_status rmm_text_passages(const rmm_page_box* bands, size_t band_count,
 
   rmm_arena *arena = rmm_arena_create(), *work = rmm_arena_create(),
             *scratch = nullptr;
+
   if (!arena || !work) {
     status = RMM_ERR_OUT_OF_MEMORY;
     goto fail;
   }
 
-  rmm_passages* result = rmm_arena_calloc(arena, 1, sizeof *result);
-  rmm_marked_passage* items =
-      rmm_arena_calloc(arena, band_count, sizeof *items);
-  passage_work* meta = rmm_arena_calloc(work, band_count, sizeof *meta);
+  passage_build b = {.arena = arena,
+                     .work = work,
+                     .bands = bands,
+                     .lines = lines,
+                     .line_count = line_count,
+                     .total = total,
+                     .alone = alone,
+                     .alone_count = alone_count};
+  b.result = rmm_arena_calloc(arena, 1, sizeof *b.result);
+  b.items = rmm_arena_calloc(arena, band_count, sizeof *b.items);
+  b.meta = rmm_arena_calloc(work, band_count, sizeof *b.meta);
   key_index* keys = rmm_arena_calloc(work, alone_count, sizeof *keys);
   size_t* alone_totals =
       rmm_arena_calloc(work, alone_count, sizeof *alone_totals);
-  size_t capacity = table_capacity(band_count);
-  size_t* slots = rmm_arena_calloc(work, capacity, sizeof *slots);
+  bool table = slot_table_create(work, band_count, &b.quoted);
 
-  if (!result || !items || !meta || !keys || !alone_totals || !capacity ||
-      !slots) {
+  if (!b.result || !b.items || !b.meta || !keys || !alone_totals || !table) {
     status = RMM_ERR_OUT_OF_MEMORY;
     goto fail;
   }
 
-  *result = (rmm_passages){items, 0, arena};
+  *b.result = (rmm_passages){b.items, 0, arena};
+  b.keys = keys;
+  b.alone_totals = alone_totals;
+
   for (size_t i = 0; i < alone_count; i += 1) {
     keys[i] = (key_index){alone[i].band, i};
     status = rmm_validate_lines(alone[i].lines, alone[i].line_count,
@@ -336,10 +547,8 @@ rmm_status rmm_text_passages(const rmm_page_box* bands, size_t band_count,
 
   /* Multiple bands reuse the same unions. Single-piece lines already
    * store their own bounds, so a second copy rarely helps sparse pages. */
-  rmm_page_box* spans = nullptr;
-
   if (band_count > 1 && total > line_count) {
-    spans = rmm_arena_array(work, line_count, sizeof *spans);
+    rmm_page_box* spans = rmm_arena_array(work, line_count, sizeof *spans);
 
     if (!spans) {
       status = RMM_ERR_OUT_OF_MEMORY;
@@ -348,6 +557,8 @@ rmm_status rmm_text_passages(const rmm_page_box* bands, size_t band_count,
 
     for (size_t i = 0; i < line_count; i += 1)
       if (lines[i].count) spans[i] = span(lines[i]);
+
+    b.spans = spans;
   }
 
   for (size_t i = 0; i < band_count; i += 1) {
@@ -358,125 +569,21 @@ rmm_status rmm_text_passages(const rmm_page_box* bands, size_t band_count,
       goto fail;
     }
 
-    selection page = {0}, cut = {0};
-    status =
-        select_text(scratch, bands[i], lines, line_count, total, spans, &page);
+    status = build_page_passage(&b, scratch, i);
 
     if (status != RMM_OK) goto fail;
-
-    size_t slot = (size_t)page.hash & (capacity - 1);
-
-    if (page.count) {
-      while (slots[slot] &&
-             !same_selection(page, meta[slots[slot] - 1].selected))
-        slot = (slot + 1) & (capacity - 1);
-
-      if (slots[slot]) {
-        passage_work* first = &meta[slots[slot] - 1];
-        repeat* again = rmm_arena_calloc(work, 1, sizeof *again);
-
-        if (!again) {
-          status = RMM_ERR_OUT_OF_MEMORY;
-          goto fail;
-        }
-
-        again->band = i;
-
-        if (first->last)
-          first->last->next = again;
-        else
-          first->first = again;
-
-        first->last = again;
-        first->repeats += 1;
-        rmm_arena_destroy(scratch);
-        scratch = nullptr;
-        continue;
-      }
-    }
-
-    size_t own = find_key(keys, alone_count, i);
-
-    if (own != SIZE_MAX) {
-      status =
-          select_text(scratch, bands[i], alone[own].lines,
-                      alone[own].line_count, alone_totals[own], nullptr, &cut);
-
-      if (status != RMM_OK) goto fail;
-    }
-
-    selection quoted = page.count ? page : cut;
-
-    if (quoted.count) {
-      if (!rmm_box_valid(quoted.place)) {
-        status = RMM_ERR_INVALID_ARGUMENT;
-        goto fail;
-      }
-
-      size_t at = result->count;
-      rmm_marked_passage* p = &items[at];
-      p->band = i;
-      p->place = quoted.place;
-
-      if (!copy_string(arena, quoted.text, &p->text)) {
-        status = RMM_ERR_OUT_OF_MEMORY;
-        goto fail;
-      }
-
-      if (page.count && cut.count) {
-        bool equal;
-        status = rmm_text_equal(scratch, page.text, cut.text, &equal);
-
-        if (status != RMM_OK) goto fail;
-
-        if (!equal && !copy_string(arena, cut.text, &p->second)) {
-          status = RMM_ERR_OUT_OF_MEMORY;
-          goto fail;
-        }
-      }
-
-      if (page.count) {
-        identity* identities =
-            rmm_arena_array(work, page.count, sizeof *identities);
-
-        if (!identities) {
-          status = RMM_ERR_OUT_OF_MEMORY;
-          goto fail;
-        }
-
-        memcpy(identities, page.pieces, page.count * sizeof *identities);
-        meta[at].selected = (selection){
-            .pieces = identities, .count = page.count, .hash = page.hash};
-        slots[slot] = at + 1;
-      }
-
-      result->count += 1;
-    }
 
     rmm_arena_destroy(scratch);
     scratch = nullptr;
   }
 
-  for (size_t i = 0; i < result->count; i += 1)
-    if (meta[i].repeats) {
-      size_t* again = rmm_arena_calloc(arena, meta[i].repeats, sizeof *again);
+  status = attach_repeats(&b);
 
-      if (!again) {
-        status = RMM_ERR_OUT_OF_MEMORY;
-        goto fail;
-      }
+  if (status != RMM_OK) goto fail;
 
-      size_t at = 0;
-
-      for (repeat* r = meta[i].first; r; r = r->next) again[at++] = r->band;
-
-      items[i].again = again;
-      items[i].again_count = at;
-    }
-
-  qsort(items, result->count, sizeof *items, passage_order);
+  qsort(b.items, b.result->count, sizeof *b.items, passage_order);
   rmm_arena_destroy(work);
-  *out = result;
+  *out = b.result;
   return rmm_finish(error, RMM_OK);
 fail:
   rmm_arena_destroy(scratch);
@@ -633,6 +740,124 @@ fail:
   return rmm_finish(error, status);
 }
 
+/* What rmm_text_brought shares between matching lines to strips and
+ * copying them into groups. */
+typedef struct {
+  /* Owns the result, which outlives the call. */
+  rmm_arena* arena;
+  /* The sheet lines being grouped. */
+  const rmm_line* lines;
+  /* Number of sheet lines. */
+  size_t line_count;
+  /* The mark strips, paired by index with numbered. */
+  const rmm_mark_strip* strips;
+  /* The band number of each strip. */
+  const size_t* numbered;
+  /* Number of strips that have a band number. */
+  size_t paired;
+  /* The result being filled. */
+  rmm_readings* result;
+  /* The result's groups, one per distinct band. */
+  rmm_band_reading* groups;
+  /* Group of each line, or SIZE_MAX when no strip owns it. */
+  size_t* assignment;
+  /* Strip that owns each assigned line. */
+  size_t* chosen;
+  /* Lines already copied into each group. */
+  size_t* used;
+  /* Groups keyed by band number. */
+  slot_table bands;
+  /* Each group's line array, writable while it is filled. */
+  rmm_line** group_lines;
+} brought_build;
+
+/* What a probe of brought_build.bands compares against. */
+typedef struct {
+  /* The groups found so far. */
+  const rmm_band_reading* groups;
+  /* The band number being looked up. */
+  size_t band;
+} band_probe;
+
+/* True if the group at index belongs to the probe's band. */
+static bool has_band(const void* context, size_t index) {
+  const band_probe* probe = context;
+  return probe->groups[index].band == probe->band;
+}
+
+/* Assigns each line to the first strip whose sheet extent holds the line's
+ * vertical middle, opening a group the first time a band appears, and
+ * counts every group's lines. */
+static void match_lines_to_strips(brought_build* b) {
+  for (size_t i = 0; i < b->line_count; i += 1) {
+    b->assignment[i] = SIZE_MAX;
+
+    if (!b->lines[i].count) continue;
+
+    rmm_page_box box = span(b->lines[i]);
+    double middle = (box.y0 + box.y1) / 2;
+
+    for (size_t j = 0; j < b->paired; j += 1) {
+      rmm_page_box sheet = b->strips[j].in_sheet;
+
+      if (!(sheet.y0 <= middle && middle <= sheet.y1)) continue;
+
+      band_probe probe = {b->groups, b->numbered[j]};
+      size_t slot = slot_table_find(b->bands, hash_number(b->numbered[j]),
+                                    has_band, &probe);
+
+      if (!b->bands.slots[slot]) {
+        b->groups[b->result->count].band = b->numbered[j];
+        b->bands.slots[slot] = ++b->result->count;
+      }
+
+      size_t group = b->bands.slots[slot] - 1;
+      b->assignment[i] = group;
+      b->chosen[i] = j;
+      b->groups[group].line_count += 1;
+      break;
+    }
+  }
+}
+
+/* Gives every group its line array, then copies each assigned line into its
+ * group with the piece boxes mapped from the strip's sheet extent onto its
+ * page extent. */
+static rmm_status copy_groups(brought_build* b) {
+  for (size_t i = 0; i < b->result->count; i += 1) {
+    b->group_lines[i] = rmm_arena_calloc(b->arena, b->groups[i].line_count,
+                                         sizeof **b->group_lines);
+
+    if (!b->group_lines[i]) return RMM_ERR_OUT_OF_MEMORY;
+
+    b->groups[i].lines = b->group_lines[i];
+  }
+
+  for (size_t i = 0; i < b->line_count; i += 1)
+    if (b->assignment[i] != SIZE_MAX) {
+      size_t group = b->assignment[i];
+      rmm_line line = b->lines[i];
+      rmm_mark_strip strip = b->strips[b->chosen[i]];
+      rmm_placed_text* pieces =
+          rmm_arena_calloc(b->arena, line.count, sizeof *pieces);
+
+      if (!pieces) return RMM_ERR_OUT_OF_MEMORY;
+
+      for (size_t j = 0; j < line.count; j += 1) {
+        pieces[j].box = rmm_box_within(
+            rmm_box_inside(line.pieces[j].box, strip.in_sheet), strip.on_page);
+
+        if (!rmm_box_valid(pieces[j].box)) return RMM_ERR_INVALID_ARGUMENT;
+        if (!copy_string(b->arena, line.pieces[j].text, &pieces[j].text))
+          return RMM_ERR_OUT_OF_MEMORY;
+      }
+
+      b->group_lines[group][b->used[group]++] = (rmm_line){pieces, line.count};
+    }
+
+  return RMM_OK;
+}
+
 /* Groups lines by the mark strip that owns them, mapping boxes from sheet to
  * page coordinates; see text.h. */
 rmm_status rmm_text_brought(const rmm_line* lines, size_t line_count,
@@ -658,90 +883,35 @@ rmm_status rmm_text_brought(const rmm_line* lines, size_t line_count,
 
   if (!arena || !work) goto fail;
 
-  rmm_readings* result = rmm_arena_calloc(arena, 1, sizeof *result);
+  brought_build b = {.arena = arena,
+                     .lines = lines,
+                     .line_count = line_count,
+                     .strips = strips,
+                     .numbered = numbered,
+                     .paired = paired};
+  b.result = rmm_arena_calloc(arena, 1, sizeof *b.result);
 
   /* Each group needs both a matching line and a numbered strip. */
   size_t max_groups = paired < line_count ? paired : line_count;
-  rmm_band_reading* groups =
-      rmm_arena_calloc(arena, max_groups, sizeof *groups);
-  size_t* assignment = rmm_arena_calloc(work, line_count, sizeof *assignment);
-  size_t* chosen = rmm_arena_calloc(work, line_count, sizeof *chosen);
-  size_t* used = rmm_arena_calloc(work, max_groups, sizeof *used);
-  size_t capacity = table_capacity(max_groups);
-  size_t* slots = rmm_arena_calloc(work, capacity, sizeof *slots);
-  rmm_line** group_lines =
-      rmm_arena_calloc(work, max_groups, sizeof *group_lines);
+  b.groups = rmm_arena_calloc(arena, max_groups, sizeof *b.groups);
+  b.assignment = rmm_arena_calloc(work, line_count, sizeof *b.assignment);
+  b.chosen = rmm_arena_calloc(work, line_count, sizeof *b.chosen);
+  b.used = rmm_arena_calloc(work, max_groups, sizeof *b.used);
+  bool table = slot_table_create(work, max_groups, &b.bands);
+  b.group_lines = rmm_arena_calloc(work, max_groups, sizeof *b.group_lines);
 
-  if (!result || !groups || !assignment || !chosen || !used || !capacity ||
-      !slots || !group_lines)
+  if (!b.result || !b.groups || !b.assignment || !b.chosen || !b.used ||
+      !table || !b.group_lines)
     goto fail;
 
-  *result = (rmm_readings){groups, 0, arena};
-  for (size_t i = 0; i < line_count; i += 1) {
-    assignment[i] = SIZE_MAX;
+  *b.result = (rmm_readings){b.groups, 0, arena};
+  match_lines_to_strips(&b);
+  status = copy_groups(&b);
 
-    if (!lines[i].count) continue;
-
-    rmm_page_box b = span(lines[i]);
-    double middle = (b.y0 + b.y1) / 2;
-
-    for (size_t j = 0; j < paired; j += 1)
-      if (strips[j].in_sheet.y0 <= middle && middle <= strips[j].in_sheet.y1) {
-        size_t slot = (size_t)hash_number(numbered[j]) & (capacity - 1);
-
-        while (slots[slot] && groups[slots[slot] - 1].band != numbered[j])
-          slot = (slot + 1) & (capacity - 1);
-
-        if (!slots[slot]) {
-          groups[result->count].band = numbered[j];
-          slots[slot] = ++result->count;
-        }
-
-        size_t group = slots[slot] - 1;
-        assignment[i] = group;
-        chosen[i] = j;
-        groups[group].line_count += 1;
-        break;
-      }
-  }
-
-  for (size_t i = 0; i < result->count; i += 1) {
-    group_lines[i] =
-        rmm_arena_calloc(arena, groups[i].line_count, sizeof **group_lines);
-
-    if (!group_lines[i]) goto fail;
-
-    groups[i].lines = group_lines[i];
-  }
-
-  for (size_t i = 0; i < line_count; i += 1)
-    if (assignment[i] != SIZE_MAX) {
-      size_t group = assignment[i];
-      rmm_line line = lines[i];
-      rmm_mark_strip strip = strips[chosen[i]];
-      rmm_placed_text* pieces =
-          rmm_arena_calloc(arena, line.count, sizeof *pieces);
-
-      if (!pieces) goto fail;
-
-      for (size_t j = 0; j < line.count; j += 1) {
-        pieces[j].box = rmm_box_within(
-            rmm_box_inside(line.pieces[j].box, strip.in_sheet), strip.on_page);
-
-        if (!rmm_box_valid(pieces[j].box)) {
-          status = RMM_ERR_INVALID_ARGUMENT;
-          goto fail;
-        }
-
-        if (!copy_string(arena, line.pieces[j].text, &pieces[j].text))
-          goto fail;
-      }
-
-      group_lines[group][used[group]++] = (rmm_line){pieces, line.count};
-    }
+  if (status != RMM_OK) goto fail;
 
   rmm_arena_destroy(work);
-  *out = result;
+  *out = b.result;
   return rmm_finish(error, RMM_OK);
 fail:
   rmm_arena_destroy(work);
