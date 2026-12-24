@@ -4,6 +4,8 @@
 
 #include "marks_test.h"
 
+/* Checks box conversion between a frame and fractional coordinates, including
+ * extreme values. */
 int main(void) {
   rmm_page_box frame = B(.25, .75, .25, .75), cut = B(0, .5, 0, 1),
                page = B(.25, .5, .25, .75);
@@ -37,9 +39,11 @@ int main(void) {
   rmm_placed_text placed = rmm_place_line(recognized);
   TEXT(placed.text, "Здесь отмечено одно");
   CHECK(box_equal(placed.box, page));
-  CHECK(strcmp(RMMARKS_VERSION_STRING, "1.1.3") == 0);
+  CHECK(strcmp(RMMARKS_VERSION_STRING, "1.1.4") == 0);
+
   for (int i = 0; i <= 3; i += 1)
     CHECK(strlen(rmm_status_string((rmm_status)i)) > 0);
+
   CHECK(strcmp(rmm_status_string((rmm_status)999), "unknown status") == 0);
   rmm_passages_free(nullptr);
   rmm_blocks_free(nullptr);

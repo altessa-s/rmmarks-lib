@@ -5,19 +5,25 @@
 #include "marks_test.h"
 #include "rmm_internal.h"
 
+/* Checks that the passage text for input equals expected after trimming. */
 static void trimmed(const char* input, const char* expected) {
   rmm_placed_text p = {{input, strlen(input)}, B(0, 1, 0, 1)};
   rmm_line line = {&p, 1};
   rmm_page_box band = B(0, 1, 0, 1);
   rmm_passages* r = find(&band, 1, &line, 1, nullptr, 0);
+
   if (*expected) {
     CHECK(r->count == 1);
+
     if (r->count) TEXT(r->items[0].text, expected);
+
   } else
     CHECK(r->count == 0);
   rmm_passages_free(r);
 }
 
+/* Checks that two readings compare equal or not as expected under canonical
+ * equivalence. */
 static void equal_readings(const char* a, const char* b, bool equal) {
   rmm_page_box band = B(0, 1, 0, 1);
   rmm_placed_text p = {{a, strlen(a)}, band}, q = {{b, strlen(b)}, band};
@@ -25,10 +31,13 @@ static void equal_readings(const char* a, const char* b, bool equal) {
   rmm_band_reading alone = {0, &cut, 1};
   rmm_passages* r = find(&band, 1, &page, 1, &alone, 1);
   CHECK(r->count == 1);
+
   if (r->count) CHECK((r->items[0].second.bytes == nullptr) == equal);
+
   rmm_passages_free(r);
 }
 
+/* Runs the trimming and canonical-equivalence checks. */
 int main(void) {
   trimmed("\t\r\n слово \t", "слово");
   trimmed("\u00A0\u1680\u2003слово\u202F\u205F\u3000", "слово");
@@ -56,8 +65,10 @@ int main(void) {
       {0xC0, 0x80, 0, 0}, {0xED, 0xA0, 0x80, 0}, {0xF4, 0x90, 0x80, 0x80},
       {0xE2, 0x82, 0, 0}, {0xFF, 0, 0, 0},       {0x80, 0, 0, 0}};
   size_t lengths[] = {2, 3, 4, 2, 1, 1};
+
   for (size_t i = 0; i < N(bad); i += 1)
     CHECK(!rmm_utf8_valid((rmm_str){(const char*)bad[i], lengths[i]}));
+
   CHECK(rmm_utf8_valid(RMM_STR("😀 Привет 你好 العربية")));
   /* Counted strings preserve embedded NUL rather than truncating at it. */
   const char with_zero[] = {'a', 0, 'b'};
@@ -66,10 +77,12 @@ int main(void) {
   rmm_line line = {&p, 1};
   rmm_passages* r = find(&band, 1, &line, 1, nullptr, 0);
   CHECK(r->count == 1);
+
   if (r->count) {
     CHECK(r->items[0].text.length == 3);
     CHECK(memcmp(r->items[0].text.bytes, with_zero, 3) == 0);
   }
+
   rmm_passages_free(r);
   return rm_test_report("unicode");
 }
