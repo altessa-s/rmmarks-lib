@@ -128,7 +128,9 @@ empty successful result is distinct from failure. `out_error` is optional.
 
 Pointers must address the declared counts; the API cannot validate arbitrary
 addresses. Coordinates must have finite extents and finite vertical sums.
-Finite degenerate and inverted boxes retain the Swift arithmetic; `inside`
+A finite inverted box (`x0 > x1` or `y0 > y1`) is not an error, but it
+marks nothing: such a band selects no text, a strip with such a sheet or
+page frame owns no line, and such a word is left out of its line. `inside`
 returns its input unchanged for a frame with non-positive width or height.
 The two direct box functions perform arithmetic without allocating or reporting
 errors; callers using their outputs must check them when geometry is untrusted.
