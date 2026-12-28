@@ -253,9 +253,44 @@ static void extreme_line_spans(void) {
   rmm_passages_free(r);
 }
 
+/* Checks that an inverted band selects nothing, even where the vertical
+ * tolerance would reach the line, and that an inverted word is left out of
+ * its line in both readings. */
+static void inverted_boxes(void) {
+  rmm_placed_text word = W("word", 0, 1, 0, 1);
+  rmm_line line = {&word, 1};
+  rmm_band_reading alone = {0, &line, 1};
+  rmm_page_box band = B(0, 1, .51, .49);
+  rmm_passages* r = find(&band, 1, &line, 1, &alone, 1);
+  CHECK(!r->count);
+  rmm_passages_free(r);
+
+  rmm_placed_text words[] = {W("kept", 0, .5, 0, 1),
+                             W("dropped", .9, .6, 0, 1)};
+  rmm_line mixed = LINE(words);
+  alone.lines = &mixed;
+  rmm_page_box unit = B(0, 1, 0, 1);
+  r = find(&unit, 1, &mixed, 1, &alone, 1);
+  CHECK(r->count == 1);
+
+  if (r->count) {
+    TEXT(r->items[0].text, "kept");
+    CHECK(!r->items[0].second.bytes);
+    CHECK(r->items[0].place.x1 == .5);
+  }
+
+  rmm_passages_free(r);
+  rmm_placed_text lost = W("lost", .9, .1, 0, 1);
+  rmm_line only = {&lost, 1};
+  r = find(&unit, 1, &only, 1, nullptr, 0);
+  CHECK(!r->count);
+  rmm_passages_free(r);
+}
+
 /* Runs every passage check. */
 int main(void) {
   extreme_line_spans();
+  inverted_boxes();
 
   handwritten_notes();
   word_and_line();

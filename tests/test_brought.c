@@ -32,10 +32,36 @@ static void large_frame_offsets(void) {
   rmm_readings_free(r);
 }
 
+/* Checks that strips with an inverted sheet or page frame own no line and
+ * that an inverted word is left out of the line it came in. */
+static void inverted_boxes(void) {
+  rmm_page_box unit = B(0, 1, 0, 1), inverted = B(.9, .1, 0, 1);
+  rmm_placed_text words[] = {W("word", 0, 1, 0, 1), W("invalid", .9, .1, 0, 1)};
+  rmm_line line = LINE(words);
+  rmm_mark_strip strips[] = {{unit, inverted}, {inverted, unit}, {unit, unit}};
+  size_t numbers[] = {4, 5, 6};
+  rmm_readings* r = bring(&line, 1, strips, 3, numbers, 3);
+  CHECK(r->count == 1);
+
+  if (r->count) {
+    CHECK(r->items[0].band == 6);
+    CHECK(r->items[0].line_count == 1);
+    CHECK(r->items[0].lines[0].count == 1);
+    TEXT(r->items[0].lines[0].pieces[0].text, "word");
+  }
+
+  rmm_readings_free(r);
+  rmm_line lost = {&words[1], 1};
+  r = bring(&lost, 1, strips, 3, numbers, 3);
+  CHECK(!r->count);
+  rmm_readings_free(r);
+}
+
 /* Checks how lines are grouped by strip and mapped from sheet to page
  * coordinates. */
 int main(void) {
   large_frame_offsets();
+  inverted_boxes();
 
   rmm_mark_strip strips[] = {{B(.1, .9, .1, .2), B(0, 1, 0, .4)},
                              {B(.1, .9, .5, .6), B(0, 1, .6, 1)}};
